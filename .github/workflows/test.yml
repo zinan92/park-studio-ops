@@ -1,0 +1,29 @@
+name: test
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      # 先只装正式依赖并启动一次：漏声明依赖时会在这里失败
+      - name: Clean install starts
+        run: |
+          pip install .
+          PARK_OPS_AUTOLINK=0 PARK_OPS_DATA="$RUNNER_TEMP/data" park-ops serve --port 18794 &
+          curl --retry 20 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:18794/api/health
+      - run: pip install -e ".[dev]"
+      - run: ruff check src tests --select F,E9 --target-version py311
+      - run: for f in src/park_ops/static/app.js src/park_ops/static/js/*.js; do node --input-type=module --check < "$f" || exit 1; done
+      - run: pytest -q

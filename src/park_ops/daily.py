@@ -16,6 +16,8 @@ import httpx
 from . import config
 
 _RSS_TTL_S = 900.0
+_RETRY_AFTER_S = 60.0  # 拉取失败后隔多久再试，避免离线时每次刷新都卡 8 秒
+_failed_at: dict[str, float] = {}
 
 
 def _cache_file(url: str) -> Path:
@@ -40,14 +42,18 @@ def _fetch_rss_xml(url: str, *, ttl_s: float = _RSS_TTL_S) -> str:
                 return cached
         except OSError:
             cached = ""
+    if now - _failed_at.get(u, 0.0) < _RETRY_AFTER_S:
+        return cached
     try:
         with httpx.Client(timeout=8.0, follow_redirects=True) as client:
             resp = client.get(u, headers={"User-Agent": "ParkStudioOPS/0.1 (+https://github.com/zinan92/park-studio-ops)"})
             if resp.status_code == 200 and "<rss" in resp.text[:500].lower():
                 cache_path.write_text(resp.text, encoding="utf-8")
+                _failed_at.pop(u, None)
                 return resp.text
     except Exception:
         pass
+    _failed_at[u] = now
     return cached
 
 

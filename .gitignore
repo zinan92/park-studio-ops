@@ -11,3 +11,4 @@ venv/
 *.db-shm
 *.db-wal
 cookies*.json
+.coverage

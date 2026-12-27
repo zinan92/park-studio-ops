@@ -55,7 +55,7 @@ def _port_of(cfg: dict[str, Any] | None = None) -> int:
     return int(c.get("chromePort") or 9333)
 
 
-def _profile_of(cfg: dict[str, Any] | None = None) -> Path:
+def profile_of(cfg: dict[str, Any] | None = None) -> Path:
     c = cfg or config.load_config()
     raw = str(c.get("chromeProfile") or config.default_chrome_profile())
     return Path(raw).expanduser()
@@ -65,7 +65,7 @@ def chrome_status(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     """非侵入式探测专用 Chrome 是否在线（不自动拉起）。"""
     c = cfg or config.load_config()
     port = _port_of(c)
-    profile = _profile_of(c)
+    profile = profile_of(c)
     binary = find_chrome_binary()
     shared_with_studio = ".park-studio" in str(profile)
     base = f"http://127.0.0.1:{port}"
@@ -205,7 +205,7 @@ def close_tab(port: int, tid: str) -> None:
 async def export_cookies(out_path: Path, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     """通过临时页面会话 Network.getAllCookies 导出已解密 Cookies（兼容 Chrome 159+）。"""
     c = cfg or config.load_config()
-    st = ensure_chrome(c, foreground=False)
+    st = await asyncio.to_thread(ensure_chrome, c, foreground=False)
     port = int(st["port"])
     tid, ws_url = create_blank_tab(port)
     cookies: list[dict[str, Any]] = []
@@ -270,7 +270,7 @@ async def import_cookies(in_path: Path, cfg: dict[str, Any] | None = None) -> di
         cleaned.append(item)
 
     c = cfg or config.load_config()
-    st = ensure_chrome(c, foreground=False)
+    st = await asyncio.to_thread(ensure_chrome, c, foreground=False)
     port = int(st["port"])
     tid, ws_url = create_blank_tab(port)
     imported = 0
