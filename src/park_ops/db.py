@@ -1,10 +1,13 @@
-"""Park Studio OPS SQLite 存储（~/.park-ops/ops.db）与从 ~/.park-studio/studio.db 无损导入。"""
+"""Park Studio OPS SQLite 存储（~/.park-ops/ops.db）。"""
 from __future__ import annotations
 
+import functools
 import sqlite3
+import threading
+import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from . import config
 
@@ -166,15 +169,102 @@ def db_path() -> Path:
     return config.data_dir() / "ops.db"
 
 
-def connect(path: Path | None = None) -> sqlite3.Connection:
-    target = Path(path) if path else db_path()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(target), check_same_thread=False)
+# 后加的列：(表, 列, 定义)。只追加，不改动已有列。
+_ADDED_COLUMNS = (
+    ("comment_leads", "draft_edited", "INTEGER NOT NULL DEFAULT 0"),
+    ("dm_messages", "draft_edited", "INTEGER NOT NULL DEFAULT 0"),
+    ("clients", "uid", "TEXT"),
+    ("clients", "studio_client_id", "INTEGER"),
+    ("clients", "platform", "TEXT NOT NULL DEFAULT ''"),
+    ("clients", "work_id", "TEXT NOT NULL DEFAULT ''"),
+    ("clients", "work_title", "TEXT NOT NULL DEFAULT ''"),
+    ("clients", "comment_id", "TEXT NOT NULL DEFAULT ''"),
+    ("clients", "received_cents", "INTEGER NOT NULL DEFAULT 0"),
+    ("clients", "consultations", "INTEGER NOT NULL DEFAULT 0"),
+    ("ops_intake_leads", "work_id", "TEXT NOT NULL DEFAULT ''"),
+    ("ops_intake_leads", "work_title", "TEXT NOT NULL DEFAULT ''"),
+)
+
+
+def atomic(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """写操作要么全部生效、要么全部撤销。出错不回滚的话，该线程的连接会一直占着写锁。"""
+
+    @functools.wraps(fn)
+    def wrapper(conn: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            result = fn(conn, *args, **kwargs)
+            conn.commit()
+            return result
+        except BaseException:
+            conn.rollback()
+            raise
+
+    return wrapper
+
+
+class NotFound(LookupError):
+    """要处理的记录不存在。"""
+
+
+def new_uid() -> str:
+    """线索的固定编号，与 Park Studio 对应客户时使用。"""
+    return f"ops-{uuid.uuid4().hex}"
+
+
+def _open(path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(path), check_same_thread=False, timeout=15.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=15000")
+    return conn
+
+
+def _init(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA_SQL)
+    for table, col, ddl in _ADDED_COLUMNS:
+        if col not in {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+    for (cid,) in conn.execute("SELECT id FROM clients WHERE uid IS NULL").fetchall():
+        conn.execute("UPDATE clients SET uid=? WHERE id=?", (new_uid(), cid))
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS clients_uid ON clients(uid)")
     conn.commit()
+
+
+def connect(path: Path | None = None) -> sqlite3.Connection:
+    """单线程使用的连接（命令行、测试）。"""
+    target = Path(path) if path else db_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    conn = _open(target)
+    _init(conn)
     return conn
+
+
+class ThreadLocalConnection:
+    """每个线程一条连接。
+
+    FastAPI 会在多个线程里处理请求。共用一条连接时，一个请求的 commit 会提交另一个请求写到一半的内容，
+    并偶发 InterfaceError。各用各的连接后，事务互不干扰，写入排队由 SQLite 处理。
+    """
+
+    def __init__(self, path: Path | None = None) -> None:
+        self._path = Path(path) if path else db_path()
+        self._local = threading.local()
+        connect(self._path).close()
+
+    def _conn(self) -> sqlite3.Connection:
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = self._local.conn = _open(self._path)
+        return conn
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn(), name)
+
+    def __enter__(self) -> sqlite3.Connection:
+        return self._conn().__enter__()
+
+    def __exit__(self, *exc: Any) -> Any:
+        return self._conn().__exit__(*exc)
 
 
 def log_event(conn: sqlite3.Connection, platform: str, action: str, result: str = "") -> None:
@@ -182,127 +272,3 @@ def log_event(conn: sqlite3.Connection, platform: str, action: str, result: str 
         "INSERT INTO ops_logs(ts, platform, action, result) VALUES (?,?,?,?)",
         (now_iso(), (platform or "")[:32], (action or "")[:80], (result or "")[:200]),
     )
-
-
-def migrate_from_park_studio(
-    conn: sqlite3.Connection,
-    studio_db: Path | None = None,
-    *,
-    only_if_empty: bool = False,
-) -> dict[str, Any]:
-    """从旧 ~/.park-studio/studio.db 无损迁移历史评论、私信、平台状态、粉丝群与问卷数据。"""
-    src_path = Path(studio_db).expanduser() if studio_db else Path("~/.park-studio/studio.db").expanduser()
-    if not src_path.is_file():
-        return {"ok": False, "migrated": False, "reason": "未找到 ~/.park-studio/studio.db"}
-
-    if only_if_empty:
-        done = conn.execute("SELECT v FROM kv WHERE k='migrated_from_park_studio'").fetchone()
-        if done:
-            return {"ok": True, "migrated": False, "reason": "已完成过迁移"}
-        cm_n = conn.execute("SELECT COUNT(*) FROM comment_leads").fetchone()[0]
-        dm_n = conn.execute("SELECT COUNT(*) FROM dm_messages").fetchone()[0]
-        if cm_n > 0 or dm_n > 0:
-            return {"ok": True, "migrated": False, "reason": "当前数据库已有数据"}
-
-    src = sqlite3.connect(str(src_path))
-    src.row_factory = sqlite3.Row
-    counts: dict[str, int] = {}
-    try:
-        src_tables = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-
-        def copy_table(table: str, cols: list[str], where: str = "") -> int:
-            if table not in src_tables:
-                return 0
-            actual_cols = {r[1] for r in src.execute(f"PRAGMA table_info({table})").fetchall()}
-            use_cols = [c for c in cols if c in actual_cols]
-            if not use_cols:
-                return 0
-            q = f"SELECT {', '.join(use_cols)} FROM {table}" + (f" WHERE {where}" if where else "")
-            rows = src.execute(q).fetchall()
-            if not rows:
-                return 0
-            placeholders = ", ".join(["?"] * len(use_cols))
-            ins = f"INSERT OR IGNORE INTO {table}({', '.join(use_cols)}) VALUES ({placeholders})"
-            n = 0
-            for r in rows:
-                cur = conn.execute(ins, tuple(r[c] for c in use_cols))
-                if cur.rowcount > 0:
-                    n += 1
-            return n
-
-        counts["platform_status"] = copy_table(
-            "platform_status",
-            ["platform", "state", "detail", "checked_at", "updated_at"],
-            "platform IN ('xhs','douyin','channels','x')",
-        )
-        counts["platform_sync_state"] = copy_table(
-            "platform_sync_state",
-            ["platform", "kind", "status", "count", "error_msg", "last_attempt_at", "last_success_at"],
-            "kind='ops' AND platform IN ('xhs','douyin','channels','x')",
-        )
-        counts["comment_leads"] = copy_table(
-            "comment_leads",
-            [
-                "platform", "work_id", "comment_id", "work_title", "author_name", "author_bio",
-                "ip_label", "lead_tier", "text", "digg_count", "reply_count", "comment_ts",
-                "intent", "intent_tag", "intent_score", "status", "draft_reply", "template_key",
-                "replied_text", "replied_at", "client_id", "collected_at", "updated_at",
-            ],
-            "platform IN ('xhs','douyin','channels','x')",
-        )
-        counts["dm_messages"] = copy_table(
-            "dm_messages",
-            [
-                "platform", "thread_id", "message_id", "sender_name", "sender_handle", "sender_bio",
-                "text", "context_summary", "msg_ts", "needs_reply", "priority_tier", "priority_reason",
-                "status", "draft_reply", "template_key", "replied_text", "replied_at", "client_id",
-                "url", "collected_at", "updated_at",
-            ],
-            "platform IN ('xhs','douyin','channels','x')",
-        )
-        counts["ops_groups"] = copy_table(
-            "ops_groups",
-            [
-                "id", "platform", "name", "tier", "member_count", "entry_hint",
-                "daily_enabled", "survey_interval_days", "last_daily_sent_at",
-                "last_survey_sent_at", "created_at", "updated_at",
-            ],
-        )
-        counts["ops_group_snapshots"] = copy_table(
-            "ops_group_snapshots",
-            ["group_id", "day", "member_count", "recorded_at"],
-        )
-        counts["ops_group_broadcasts"] = copy_table(
-            "ops_group_broadcasts",
-            ["group_id", "kind", "day", "title", "content", "sent_at"],
-        )
-        counts["ops_intake_leads"] = copy_table(
-            "ops_intake_leads",
-            [
-                "id", "source", "name", "wechat", "topics_json", "message", "budget_label",
-                "service_mode", "intent_tier", "stage", "amount", "platform", "client_id",
-                "submitted_at", "updated_at",
-            ],
-        )
-        counts["clients"] = copy_table(
-            "clients",
-            ["name", "niche", "stage", "amount", "source", "next_step", "note", "created_at"],
-        )
-        if "kv" in src_tables:
-            for k in ("ops_hub_last_sync", "ops_intake_last_sync"):
-                row = src.execute("SELECT v FROM kv WHERE k=?", (k,)).fetchone()
-                if row:
-                    conn.execute("INSERT OR IGNORE INTO kv(k, v) VALUES (?,?)", (k, str(row["v"])))
-
-        conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES ('migrated_from_park_studio', ?)", (now_iso(),))
-        log_event(
-            conn,
-            "迁移",
-            "从 Park Studio 导入历史数据",
-            f"评论 {counts.get('comment_leads', 0)} · 私信 {counts.get('dm_messages', 0)} · 群 {counts.get('ops_groups', 0)}",
-        )
-        conn.commit()
-    finally:
-        src.close()
-
-    return {"ok": True, "migrated": True, "counts": counts}

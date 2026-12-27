@@ -1,332 +1,372 @@
-"""Park Studio OPS FastAPI 服务。"""
+"""Park Studio OPS 本地服务。"""
 from __future__ import annotations
 
+import asyncio
+import logging
+import os
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 
-from . import __version__, cdp, config, db, engine
+from . import __version__, cdp, clients, config, db, funnel, groups, inbox, intake, migrate, platforms, security, studio_link
+from .catalog import PLATFORM_MAP, PLATFORMS
+from .chrome_lock import ChromeBusyError
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+log = logging.getLogger("park_ops")
+
+
+class ItemReq(BaseModel):
+    kind: str = "comment"
+    platform: str
+    containerId: str
+    itemId: str
+    text: str = ""
+    status: str = ""
+    amount: int = 0
+    window: str = "7d"
+
+    @property
+    def key(self) -> tuple[str, str, str, str]:
+        return (self.kind, self.platform, self.containerId, self.itemId)
+
+
+class SyncReq(BaseModel):
+    platform: str = "all"
+    window: str = "7d"
+
+
+class OpenReq(BaseModel):
+    platform: str
+    kind: str = "comment"
+    url: str = ""
+
+
+class GroupReq(BaseModel):
+    id: str = ""
+    platform: str = "douyin"
+    name: str = ""
+    tier: str = "free_local"
+    memberCount: int | None = Field(default=None, ge=0)
+    entryHint: str = ""
+    dailyEnabled: bool | None = None
+    surveyIntervalDays: int | None = Field(default=None, ge=1)
+    window: str = "7d"
+
+
+class BroadcastReq(BaseModel):
+    kind: str = "daily"
+    groupIds: list[str] | None = None
+    title: str = ""
+    content: str = ""
+    window: str = "7d"
+
+
+class IntakeSyncReq(BaseModel):
+    password: str = ""
+    window: str = "7d"
+
+
+class IntakeReq(BaseModel):
+    id: str = ""
+    source: str = "manual"
+    name: str
+    wechat: str = ""
+    topics: list[str] = Field(default_factory=list)
+    message: str = ""
+    budgetLabel: str = ""
+    serviceMode: str = "demand"
+    intentTier: str = ""
+    platform: str = ""
+    window: str = "7d"
+
+
+class StageReq(BaseModel):
+    stage: str
+    amount: int | None = Field(default=None, ge=0)
+    window: str = "7d"
+
+
+class WorkReq(BaseModel):
+    platform: str = ""
+    workId: str = ""
+    workTitle: str = ""
+    window: str = "7d"
+
+
+class WindowReq(BaseModel):
+    window: str = "7d"
+
+
+class PathReq(BaseModel):
+    path: str
+
+
+class ConfigReq(BaseModel):
+    """没有传的字段保持不变。密码与令牌传空串也保持不变，传 null 表示清除。"""
+
+    owner: str | None = None
+    chromePort: int | None = Field(default=None, ge=1024, le=65535)
+    chromeProfile: str | None = None
+    newsletterFeedUrl: str | None = None
+    newsletterFeedEnabled: bool | None = None
+    dailyPublicUrl: str | None = None
+    surveyUrl: str | None = None
+    surveyAdminOrigin: str | None = None
+    surveyAdminPassword: str | None = None
+    surveyIntervalDays: int | None = Field(default=None, ge=1)
+    repoKeyword: str | None = None
+    studioUrl: str | None = None
+    studioToken: str | None = None
+
+    def patch(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k in self.model_fields_set:
+            v = getattr(self, k)
+            if k in config.SECRET_KEYS:
+                if v != "":
+                    out[k] = v or ""
+            elif v is not None:
+                out[k] = v
+        return out
+
+
+class _FreshStatic(StaticFiles):
+    """更新版本后浏览器要拿到新文件：每次先问一下是否有变化，没变时返回 304。"""
+
+    def file_response(self, *args: Any, **kwargs: Any) -> Any:
+        resp = super().file_response(*args, **kwargs)
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
 
 
 def create_app(db_file: Path | None = None, *, auto_migrate: bool = True) -> FastAPI:
-    conn = db.connect(db_file)
+    conn: Any = db.ThreadLocalConnection(db_file)
     if auto_migrate and db_file is None:
         try:
-            db.migrate_from_park_studio(conn, only_if_empty=True)
+            migrate.run(conn, auto=True)
         except Exception:
-            pass
+            log.exception("从 Park Studio 导入历史数据失败，可在设置里重试")
+    ticker = studio_link.Ticker(conn)
 
-    app = FastAPI(title="Park Studio OPS", version=__version__)
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if os.environ.get("PARK_OPS_AUTOLINK", "1") != "0":
+            ticker.start()
+        yield
+        ticker.stop()
 
-    @app.get("/api/health")
-    def api_health() -> dict[str, Any]:
-        cfg = config.load_config()
+    app = FastAPI(title="Park Studio OPS", version=__version__, lifespan=lifespan)
+    app.add_middleware(security.LocalOnlyMiddleware, trusted_env="PARK_OPS_TRUSTED_HOSTS")
+
+    @app.exception_handler(db.NotFound)
+    def not_found(_req: Request, exc: db.NotFound) -> JSONResponse:
+        return JSONResponse({"detail": str(exc)}, status_code=404)
+
+    @app.exception_handler(ValueError)
+    def bad_request(_req: Request, exc: ValueError) -> JSONResponse:
+        return JSONResponse({"detail": str(exc)}, status_code=400)
+
+    @app.exception_handler(ChromeBusyError)
+    @app.exception_handler(platforms.SyncRunning)
+    def busy(_req: Request, exc: Exception) -> JSONResponse:
+        return JSONResponse({"detail": str(exc)}, status_code=409)
+
+    def build_funnel(window: str) -> dict[str, Any]:
+        return funnel.build(conn, config.load_config(), window=window)
+
+    def hub(limit: int = inbox.DEFAULT_LIMIT) -> dict[str, Any]:
+        return inbox.build_hub(conn, config.load_config(), limit=limit)
+
+    def after_item(req: ItemReq, **extra: Any) -> dict[str, Any]:
+        """处理一条之后只返回这一条与各处数字，不重发整个收件箱。"""
         return {
             "ok": True,
-            "version": __version__,
-            "chrome": cdp.chrome_status(cfg),
+            "item": inbox.get_item(conn, config.load_config(), req.key),
+            **inbox.counts(conn),
+            "stages": build_funnel(req.window)["stages"],
+            **extra,
         }
+
+    def push_later(tasks: BackgroundTasks) -> None:
+        tasks.add_task(studio_link.sync, conn)
+
+    # ---------- 读取 ----------
+    @app.get("/api/health")
+    def api_health() -> dict[str, Any]:
+        return {"ok": True, "app": "park-studio-ops", "version": __version__, "chrome": cdp.chrome_status()}
 
     @app.get("/api/bootstrap")
     def api_bootstrap(window: str = "7d") -> dict[str, Any]:
         cfg = config.load_config()
-        safe_cfg = {k: v for k, v in cfg.items() if k != "surveyAdminPassword"}
-        safe_cfg["hasSurveyAdminPassword"] = bool(str(cfg.get("surveyAdminPassword") or "").strip())
-        logs = [dict(r) for r in conn.execute("SELECT * FROM ops_logs ORDER BY id DESC LIMIT 30").fetchall()]
-        clients = [dict(r) for r in conn.execute("SELECT * FROM clients ORDER BY id DESC LIMIT 100").fetchall()]
         return {
             "ok": True,
             "version": __version__,
-            "config": safe_cfg,
+            "config": config.public_config(cfg),
             "chrome": cdp.chrome_status(cfg),
-            "hub": engine.build_ops_hub(conn, cfg),
-            "funnel": engine.build_ops_funnel(conn, cfg, window=window),
-            "clients": clients,
-            "logs": logs,
+            "hub": hub(),
+            "funnel": build_funnel(window),
+            "clients": clients.recent(conn),
+            "studio": studio_link.state(conn, cfg),
+            "works": studio_link.works(conn),
+            "logs": [dict(r) for r in conn.execute("SELECT * FROM ops_logs ORDER BY id DESC LIMIT 30")],
         }
 
     @app.get("/api/hub")
-    def api_hub() -> dict[str, Any]:
-        cfg = config.load_config()
-        return {"ok": True, **engine.build_ops_hub(conn, cfg)}
+    def api_hub(limit: int = inbox.DEFAULT_LIMIT) -> dict[str, Any]:
+        return {"ok": True, **hub(max(1, min(limit, 2000)))}
 
     @app.get("/api/funnel")
     def api_funnel(window: str = "7d") -> dict[str, Any]:
-        cfg = config.load_config()
-        return {"ok": True, **engine.build_ops_funnel(conn, cfg, window=window)}
+        return {"ok": True, **build_funnel(window)}
 
-    @app.post("/api/config")
-    def api_save_config(req: dict[str, Any]) -> dict[str, Any]:
-        allowed = {
-            "owner", "chromePort", "chromeProfile", "newsletterFeedUrl",
-            "newsletterFeedEnabled", "dailyPublicUrl", "surveyUrl",
-            "surveyAdminOrigin", "surveyAdminPassword", "surveyIntervalDays", "repoKeyword",
-        }
-        patch = {k: v for k, v in (req or {}).items() if k in allowed}
-        if "chromePort" in patch:
-            patch["chromePort"] = int(patch["chromePort"] or 9333)
-        if "surveyIntervalDays" in patch:
-            patch["surveyIntervalDays"] = max(1, int(patch["surveyIntervalDays"] or 3))
-        if patch.get("surveyAdminPassword") == "":
-            patch.pop("surveyAdminPassword", None)
-        cfg = config.save_config(patch)
-        safe_cfg = {k: v for k, v in cfg.items() if k != "surveyAdminPassword"}
-        safe_cfg["hasSurveyAdminPassword"] = bool(str(cfg.get("surveyAdminPassword") or "").strip())
-        return {
-            "ok": True,
-            "config": safe_cfg,
-            "chrome": cdp.chrome_status(cfg),
-            "funnel": engine.build_ops_funnel(conn, cfg),
-        }
-
+    # ---------- 收件箱 ----------
     @app.post("/api/sync")
-    async def api_sync(req: dict[str, Any] | None = None) -> dict[str, Any]:
-        body = req or {}
-        cfg = config.load_config()
-        pid = str(body.get("platform") or "all").strip().lower()
-        win = str(body.get("window") or "7d")
-        try:
-            if pid in ("", "all"):
-                res = await engine.scan_all_ops_cdp(conn, cfg)
-            else:
-                res = await engine.scan_ops_platform_cdp(conn, pid, cfg)
-            return {**res, "funnel": engine.build_ops_funnel(conn, cfg, window=win)}
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
-        except Exception as exc:
-            raise HTTPException(502, f"同步失败：{exc}") from exc
+    async def api_sync(req: SyncReq, tasks: BackgroundTasks) -> dict[str, Any]:
+        res = await platforms.sync(conn, config.load_config(), req.platform.strip().lower())
+        push_later(tasks)
+        return {**res, "hub": await asyncio.to_thread(hub), "funnel": await asyncio.to_thread(build_funnel, req.window)}
+
+    @app.post("/api/item/draft")
+    def api_item_draft(req: ItemReq) -> dict[str, Any]:
+        return {"ok": True, "warnings": inbox.save_draft(conn, req.key, req.text)}
 
     @app.post("/api/item/mark-replied")
-    def api_item_mark_replied(req: dict[str, Any]) -> dict[str, Any]:
-        cfg = config.load_config()
-        win = str(req.get("window") or "7d")
-        try:
-            res = engine.mark_ops_item_replied(
-                conn,
-                kind=str(req.get("kind") or "comment").lower(),
-                platform=str(req.get("platform") or "douyin").lower(),
-                container_id=str(req.get("containerId") or ""),
-                item_id=str(req.get("itemId") or ""),
-                text=str(req.get("text") or ""),
-                template_key=str(req.get("templateKey") or "custom"),
-                cfg=cfg,
-            )
-            return {**res, "funnel": engine.build_ops_funnel(conn, cfg, window=win)}
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
+    def api_item_mark_replied(req: ItemReq) -> dict[str, Any]:
+        warnings = inbox.mark_replied(conn, req.key, req.text)
+        return after_item(req, warnings=warnings)
 
     @app.post("/api/item/status")
-    def api_item_status(req: dict[str, Any]) -> dict[str, Any]:
-        cfg = config.load_config()
-        win = str(req.get("window") or "7d")
-        res = engine.update_ops_item_status(
-            conn,
-            kind=str(req.get("kind") or "comment").lower(),
-            platform=str(req.get("platform") or "douyin").lower(),
-            container_id=str(req.get("containerId") or ""),
-            item_id=str(req.get("itemId") or ""),
-            status=str(req.get("status") or ""),
-            draft_reply=req.get("draftReply") if isinstance(req.get("draftReply"), str) else None,
-            cfg=cfg,
-        )
-        return {**res, "funnel": engine.build_ops_funnel(conn, cfg, window=win)}
+    def api_item_status(req: ItemReq) -> dict[str, Any]:
+        inbox.set_status(conn, req.key, req.status)
+        return after_item(req)
 
     @app.post("/api/item/to-client")
-    def api_item_to_client(req: dict[str, Any]) -> dict[str, Any]:
-        cfg = config.load_config()
-        try:
-            return engine.convert_ops_item_to_client(
-                conn,
-                kind=str(req.get("kind") or "comment").lower(),
-                platform=str(req.get("platform") or "douyin").lower(),
-                container_id=str(req.get("containerId") or ""),
-                item_id=str(req.get("itemId") or ""),
-                amount=int(req.get("amount") or 0),
-                cfg=cfg,
-            )
-        except KeyError as exc:
-            raise HTTPException(404, str(exc)) from exc
+    def api_item_to_client(req: ItemReq, tasks: BackgroundTasks) -> dict[str, Any]:
+        client_id = inbox.to_client(conn, req.key, req.amount)
+        push_later(tasks)
+        return after_item(req, clientId=client_id)
 
+    # ---------- 专用 Chrome ----------
     @app.post("/api/open-page")
-    def api_open_page(req: dict[str, Any]) -> dict[str, Any]:
-        cfg = config.load_config()
-        pid = str(req.get("platform") or "douyin").strip().lower()
-        kind = str(req.get("kind") or "comment").strip().lower()
-        custom_url = str(req.get("url") or "").strip()
-        spec = engine.OPS_PLATFORM_MAP.get(pid)
-        if custom_url.startswith(("http://", "https://")):
-            url = custom_url
+    def api_open_page(req: OpenReq) -> dict[str, Any]:
+        spec = PLATFORM_MAP.get(req.platform)
+        if req.url.startswith(("http://", "https://")):
+            url = req.url
         elif spec:
-            url = spec["loginUrl"] if kind == "login" else (spec["dmUrl"] if kind == "dm" else spec["commentUrl"])
+            url = spec[{"login": "loginUrl", "dm": "dmUrl"}.get(req.kind, "commentUrl")]
         else:
-            raise HTTPException(400, f"未知平台：{pid}")
+            raise HTTPException(400, f"未知平台：{req.platform}")
         try:
-            res = cdp.open_tab(url, cfg, foreground=True)
-            db.log_event(conn, spec["name"] if spec else pid, f"打开页面({kind})", url)
-            conn.commit()
-            return res
+            res = cdp.open_tab(url, foreground=True)
         except Exception as exc:
             raise HTTPException(502, f"打开专用 Chrome 失败：{exc}") from exc
+        db.log_event(conn, spec["name"] if spec else req.platform, f"打开页面({req.kind})", url)
+        conn.commit()
+        return res
 
     @app.post("/api/platforms/login-all")
     def api_login_all() -> dict[str, Any]:
-        cfg = config.load_config()
-        opened = []
-        for spec in engine.OPS_PLATFORMS:
-            cdp.open_tab(spec["loginUrl"], cfg, foreground=True)
-            opened.append(spec["id"])
-        return {"ok": True, "opened": opened, "chrome": cdp.chrome_status(cfg)}
-
-    @app.post("/api/groups")
-    def api_group_upsert(req: dict[str, Any]) -> dict[str, Any]:
-        cfg = config.load_config()
-        mc_raw = req.get("memberCount")
-        mc = int(mc_raw) if mc_raw is not None and str(mc_raw).strip() != "" else None
-        iv_raw = req.get("surveyIntervalDays")
-        iv = int(iv_raw) if iv_raw is not None and str(iv_raw).strip() != "" else None
-        de = req.get("dailyEnabled")
         try:
-            grp = engine.upsert_ops_group(
-                conn,
-                platform=str(req.get("platform") or "douyin"),
-                name=str(req.get("name") or ""),
-                group_id=str(req.get("id") or ""),
-                tier=str(req.get("tier") or "free_local"),
-                member_count=mc,
-                entry_hint=str(req.get("entryHint") or ""),
-                daily_enabled=bool(de) if de is not None else None,
-                survey_interval_days=iv,
-            )
-            win = str(req.get("window") or "7d")
-            return {"ok": True, "group": grp, "funnel": engine.build_ops_funnel(conn, cfg, window=win)}
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
-
-    @app.delete("/api/groups/{group_id}")
-    def api_group_delete(group_id: str, window: str = "7d") -> dict[str, Any]:
-        cfg = config.load_config()
-        deleted = engine.delete_ops_group(conn, group_id)
-        return {"ok": deleted, "funnel": engine.build_ops_funnel(conn, cfg, window=window)}
-
-    @app.post("/api/groups/sync-cdp")
-    async def api_groups_sync_cdp(req: dict[str, Any] | None = None) -> dict[str, Any]:
-        cfg = config.load_config()
-        win = str((req or {}).get("window") or "7d")
-        res = await engine.sync_ops_groups_cdp(conn, cfg)
-        return {**res, "funnel": engine.build_ops_funnel(conn, cfg, window=win)}
-
-    @app.post("/api/groups/broadcast")
-    def api_groups_broadcast(req: dict[str, Any]) -> dict[str, Any]:
-        cfg = config.load_config()
-        gids = req.get("groupIds")
-        res = engine.record_ops_broadcast(
-            conn,
-            kind=str(req.get("kind") or "daily"),
-            group_ids=gids if isinstance(gids, list) else None,
-            title=str(req.get("title") or ""),
-            content=str(req.get("content") or ""),
-        )
-        win = str(req.get("window") or "7d")
-        return {**res, "funnel": engine.build_ops_funnel(conn, cfg, window=win)}
-
-    @app.post("/api/intake/sync")
-    def api_intake_sync(req: dict[str, Any] | None = None) -> dict[str, Any]:
-        body = req or {}
-        cfg = config.load_config()
-        res = engine.sync_consultation_intake(conn, cfg, password=str(body.get("password") or ""))
-        win = str(body.get("window") or "7d")
-        return {**res, "funnel": engine.build_ops_funnel(conn, cfg, window=win)}
-
-    @app.post("/api/intake")
-    def api_intake_upsert(req: dict[str, Any]) -> dict[str, Any]:
-        cfg = config.load_config()
-        topics_raw = req.get("topics")
-        if isinstance(topics_raw, str):
-            topics = [t.strip() for t in topics_raw.replace("，", ",").split(",") if t.strip()]
-        elif isinstance(topics_raw, list):
-            topics = [str(t).strip() for t in topics_raw if str(t).strip()]
-        else:
-            topics = []
-        lead = engine.upsert_ops_intake_lead(
-            conn,
-            lead_id=str(req.get("id") or ""),
-            source=str(req.get("source") or "manual"),
-            name=str(req.get("name") or ""),
-            wechat=str(req.get("wechat") or ""),
-            topics=topics,
-            message=str(req.get("message") or ""),
-            budget_label=str(req.get("budgetLabel") or ""),
-            service_mode=str(req.get("serviceMode") or "demand"),
-            intent_tier=str(req.get("intentTier") or ""),
-            platform=str(req.get("platform") or ""),
-        )
-        win = str(req.get("window") or "7d")
-        return {"ok": True, "lead": lead, "funnel": engine.build_ops_funnel(conn, cfg, window=win)}
-
-    @app.post("/api/intake/{lead_id}/stage")
-    def api_intake_stage(lead_id: str, req: dict[str, Any]) -> dict[str, Any]:
-        cfg = config.load_config()
-        amt_raw = req.get("amount")
-        amt = int(amt_raw) if amt_raw is not None and str(amt_raw).strip() != "" else None
-        try:
-            lead = engine.update_ops_intake_stage(
-                conn,
-                lead_id,
-                stage=str(req.get("stage") or "new"),
-                amount=amt,
-            )
-            win = str(req.get("window") or "7d")
-            return {"ok": True, "lead": lead, "funnel": engine.build_ops_funnel(conn, cfg, window=win)}
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
-
-    @app.post("/api/migrate-studio")
-    def api_migrate_studio() -> dict[str, Any]:
-        cfg = config.load_config()
-        res = db.migrate_from_park_studio(conn, only_if_empty=False)
-        return {
-            **res,
-            "hub": engine.build_ops_hub(conn, cfg),
-            "funnel": engine.build_ops_funnel(conn, cfg),
-        }
+            for spec in PLATFORMS:
+                cdp.open_tab(spec["loginUrl"], foreground=True)
+        except Exception as exc:
+            raise HTTPException(502, f"打开专用 Chrome 失败：{exc}") from exc
+        return {"ok": True, "chrome": cdp.chrome_status()}
 
     @app.post("/api/cookies/export")
     async def api_cookies_export() -> dict[str, Any]:
-        cfg = config.load_config()
-        out = config.data_dir() / "cookies-export.json"
-        return await cdp.export_cookies(out, cfg)
+        return await cdp.export_cookies(config.data_dir() / "cookies-export.json")
 
     @app.post("/api/cookies/import")
-    async def api_cookies_import(req: dict[str, Any]) -> dict[str, Any]:
-        cfg = config.load_config()
-        p = str((req or {}).get("path") or "").strip()
-        if not p:
-            raise HTTPException(400, "请填写 Cookie JSON 文件路径")
+    async def api_cookies_import(req: PathReq) -> dict[str, Any]:
         try:
-            return await cdp.import_cookies(Path(p), cfg)
-        except (FileNotFoundError, ValueError) as exc:
+            return await cdp.import_cookies(Path(req.path))
+        except FileNotFoundError as exc:
             raise HTTPException(400, str(exc)) from exc
 
-    def _index_response() -> Any:
-        idx = STATIC_DIR / "index.html"
-        if idx.is_file():
-            return FileResponse(idx)
-        return HTMLResponse("<h1>Park Studio OPS</h1>")
+    # ---------- 粉丝群 ----------
+    @app.post("/api/groups")
+    def api_group_upsert(req: GroupReq) -> dict[str, Any]:
+        grp = groups.upsert_group(
+            conn, platform=req.platform, name=req.name, group_id=req.id, tier=req.tier, member_count=req.memberCount,
+            entry_hint=req.entryHint, daily_enabled=req.dailyEnabled, survey_interval_days=req.surveyIntervalDays,
+        )
+        return {"ok": True, "group": grp, "funnel": build_funnel(req.window)}
 
+    @app.delete("/api/groups/{group_id}")
+    def api_group_delete(group_id: str, window: str = "7d") -> dict[str, Any]:
+        if not groups.delete_group(conn, group_id):
+            raise HTTPException(404, "未找到该群")
+        return {"ok": True, "funnel": build_funnel(window)}
+
+    @app.post("/api/groups/sync-cdp")
+    async def api_groups_sync(req: WindowReq) -> dict[str, Any]:
+        try:
+            res = await groups.discover(conn, config.load_config())
+        except ChromeBusyError:
+            raise
+        except Exception as exc:
+            raise HTTPException(502, f"读取群列表失败：{exc}") from exc
+        return {**res, "funnel": await asyncio.to_thread(build_funnel, req.window)}
+
+    @app.post("/api/groups/broadcast")
+    def api_groups_broadcast(req: BroadcastReq) -> dict[str, Any]:
+        res = groups.record_broadcast(conn, kind=req.kind, group_ids=req.groupIds, title=req.title, content=req.content)
+        return {**res, "funnel": build_funnel(req.window)}
+
+    # ---------- 需求问卷 ----------
+    @app.post("/api/intake/sync")
+    def api_intake_sync(req: IntakeSyncReq) -> dict[str, Any]:
+        return {**intake.sync_online(conn, config.load_config(), password=req.password), "funnel": build_funnel(req.window)}
+
+    @app.post("/api/intake")
+    def api_intake_upsert(req: IntakeReq) -> dict[str, Any]:
+        lead = intake.upsert_lead(
+            conn, lead_id=req.id, source=req.source, name=req.name, wechat=req.wechat, topics=req.topics,
+            message=req.message, budget_label=req.budgetLabel, service_mode=req.serviceMode, intent_tier=req.intentTier,
+            platform=req.platform,
+        )
+        return {"ok": True, "lead": lead, "funnel": build_funnel(req.window)}
+
+    @app.post("/api/intake/{lead_id}/stage")
+    def api_intake_stage(lead_id: str, req: StageReq, tasks: BackgroundTasks) -> dict[str, Any]:
+        lead = intake.update_stage(conn, lead_id, stage=req.stage, amount=req.amount)
+        push_later(tasks)
+        return {"ok": True, "lead": lead, "funnel": build_funnel(req.window)}
+
+    @app.post("/api/intake/{lead_id}/work")
+    def api_intake_work(lead_id: str, req: WorkReq, tasks: BackgroundTasks) -> dict[str, Any]:
+        intake.set_work(conn, lead_id, platform=req.platform, work_id=req.workId, work_title=req.workTitle)
+        push_later(tasks)
+        return {"ok": True, "funnel": build_funnel(req.window)}
+
+    # ---------- 设置与 Park Studio ----------
+    @app.post("/api/config")
+    def api_save_config(req: ConfigReq, tasks: BackgroundTasks) -> dict[str, Any]:
+        cfg = config.save_config(req.patch())
+        push_later(tasks)
+        return {"ok": True, "config": config.public_config(cfg), "chrome": cdp.chrome_status(cfg), "funnel": build_funnel("7d")}
+
+    @app.post("/api/studio/sync")
+    def api_studio_sync(req: WindowReq) -> dict[str, Any]:
+        st = studio_link.sync(conn)
+        return {"studio": st, "works": studio_link.works(conn), "funnel": build_funnel(req.window)}
+
+    @app.post("/api/migrate-studio")
+    def api_migrate_studio(req: WindowReq) -> dict[str, Any]:
+        return {**migrate.run(conn), "hub": hub(), "funnel": build_funnel(req.window)}
+
+    # ---------- 页面 ----------
     @app.get("/")
-    def index_root() -> Any:
-        return _index_response()
-
     @app.get("/ops")
-    def index_ops_alias() -> Any:
-        return _index_response()
+    def index() -> FileResponse:
+        return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-store"})
 
-    if STATIC_DIR.is_dir():
-        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
-
+    app.mount("/static", _FreshStatic(directory=str(STATIC_DIR)), name="static")
     return app

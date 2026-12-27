@@ -42,6 +42,8 @@ def default_config() -> dict[str, Any]:
         "surveyAdminOrigin": "https://park-ai-intel.com",
         "surveyAdminPassword": "",
         "surveyIntervalDays": 3,
+        "studioUrl": "http://127.0.0.1:8792",  # Park Studio 地址；另一台 Mac 填它的局域网地址
+        "studioToken": "",  # 留空时读取本机 ~/.park-studio/link-token
         "repoKeyword": "zinan92/park-studio",
         "theme": "auto",
     }
@@ -63,6 +65,17 @@ def load_config() -> dict[str, Any]:
     except Exception:
         pass
     return base
+
+
+SECRET_KEYS = ("surveyAdminPassword", "studioToken")
+
+
+def public_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    """返回给前端的配置：不含密码与令牌，只说明是否已保存。"""
+    out = {k: v for k, v in cfg.items() if k not in SECRET_KEYS}
+    out["hasSurveyAdminPassword"] = bool(str(cfg.get("surveyAdminPassword") or "").strip())
+    out["hasStudioToken"] = bool(str(cfg.get("studioToken") or "").strip())
+    return out
 
 
 def save_config(patch: dict[str, Any]) -> dict[str, Any]:
